@@ -1,10 +1,12 @@
 """Reconcile numbered rest symbols with MusicXML using source page and row boundaries."""
 from __future__ import annotations
 
+from collections import Counter
 from copy import deepcopy
 from fractions import Fraction
 from functools import lru_cache
 from pathlib import Path
+import tempfile
 import xml.etree.ElementTree as ET
 
 import pymupdf
@@ -108,13 +110,30 @@ def _matching_line(block, slots, *, recognize):
 
     # Normal case. A source line already matching cell-for-cell should not
     # be reinterpreted as a mixture of missing and expanded rest groups.
+    # In recognize mode, a vector-verified H-bar rest with printed digit and
+    # zero vector noteheads overrides a stray Homr hallucinated pitch in that cell.
     if len(measures) == len(slots) and all(
-            (_full_rest(m) or _empty_rest_cell(m) or (recognize and not _pitched_cell(m))) if count else
+            (True if recognize else (_full_rest(m) or _empty_rest_cell(m))) if count else
             (not heads or _pitched_cell(m)) for m, (count, heads) in zip(measures, slots)):
         return (1,) * len(slots)
     if len(slots) > 100:
         return None
     if not any(heads for _, heads in slots) and len(slots) > 1:
+        # Pure-rest systems in recognize mode (zero vector noteheads and zero
+        # pitched OMR measures) have no note-to-bar alignment ambiguity:
+        # collapsing all rest cells onto the exact PDF slot grid is unique up to
+        # rest-cell partitioning.
+        if (recognize and any(count for count, _ in slots)
+                and not any(_pitched_cell(m) for m in measures)):
+            if len(measures) >= len(slots):
+                extra = len(measures) - len(slots)
+                rest_positions = [i for i, (c, _) in enumerate(slots) if c]
+                absorb_at = rest_positions[-1]
+                return tuple(1 + (extra if i == absorb_at else 0) for i in range(len(slots)))
+            if len(measures) < len(slots):
+                # Fewer OMR rest cells than PDF slots: assign 1 to the first
+                # len(measures) slots and insert whole rests for the remaining.
+                return tuple(1 if i < len(measures) else 0 for i in range(len(slots)))
         # Without font-verified heads, only repair a row with a surviving
         # pitched anchor. The numbered symbol still fixes its own cell.
         if not any(_pitched_cell(m) for m in measures):
@@ -164,7 +183,7 @@ def _prepare_line(block, slots, states, *, recognize):
                 return None
         if count:
             empty = take == 1 and _empty_rest_cell(measure)
-            non_full_rest = take >= 1 and recognize and not _full_rest(measure) and not _pitched_cell(measure)
+            non_full_rest = take >= 1 and recognize and not _full_rest(measure)
             declared = _rest_style(measure)
             conflict = declared not in (None, count)
             if conflict and not recognize:
@@ -214,8 +233,305 @@ def _prepare_line(block, slots, states, *, recognize):
     return measures, counts, actions
 
 
+def _normalize_rest_measure(measure, state):
+    """Replace empty or noisy non-pitched notes in a rest cell with one whole-bar rest."""
+    if _full_rest(measure):
+        return False
+    inferred = _whole_rest(measure.get('number', '1'), state)
+    if inferred is None:
+        return False
+    for old_note in list(measure.findall('note')):
+        measure.remove(old_note)
+    barline = measure.find("barline[@location='right']")
+    at = list(measure).index(barline) if barline is not None else len(measure)
+    measure.insert(at, inferred[0])
+    _remove_rest_style(measure)
+    return True
+
+
+def calibrate_multirests_with_bar_numbers(
+    pdf_path: Path,
+    root: ET.Element,
+    counts: dict[int, int],
+    *,
+    recognize: bool = False,
+) -> tuple[dict[int, int], list[dict], bool]:
+    """Use printed system-opening bar numbers to verify, infer, or calibrate long rests.
+
+    Preserves *pdf_path* untouched and mutates *root* only when a measure needs
+    whole-rest normalization or a leading excerpt measure number. Returns
+    ``(updated_counts, bar_number_checks, mutated)``.
+    """
+    parts = root.findall('part')
+    if len(parts) != 1 or any(t.text and t.text.strip() != '1' for t in root.findall('.//attributes/staves')):
+        return dict(counts), [], False
+    part = parts[0]
+    measures = part.findall('measure')
+    if not measures:
+        return dict(counts), [], False
+
+    from insitu.align import align_from_files
+
+    counts = dict(counts)
+    states = [(1, 4, 4)]
+    cur_state = (1, 4, 4)
+    for measure in measures:
+        cur_state = tuple(new if new is not None else old for new, old in zip(_read_state(measure), cur_state))
+        states.append(cur_state)
+
+    stroke_only_indices: set[int] = set()
+    aligned_rows: list[dict] = []
+    mutated = False
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp_xml = Path(tmpdir) / 'aligned.musicxml'
+        tmp_xml.write_text(ET.tostring(root, encoding='unicode', xml_declaration=True), encoding='utf-8')
+        try:
+            layouts, ranges = align_from_files(pdf_path, tmp_xml)
+        except Exception:
+            return counts, [], False
+
+    with pymupdf.open(pdf_path) as doc:
+        page_cache: dict[int, tuple] = {}
+        for pno, page in enumerate(doc, 1):
+            staves = extract_staves(page, pno)
+            if staves:
+                _, heads, numbers = _page_marks(page)
+                page_cache[pno] = (page, heads, numbers, page.get_drawings())
+
+        page_line_counter: Counter[int] = Counter()
+        for layout, details in zip(layouts, ranges):
+            pno = layout.staff.page
+            page_line_counter[pno] += 1
+            line_no = page_line_counter[pno]
+            printed_start = None
+            if pno in page_cache:
+                page, heads, numbers, drawings = page_cache[pno]
+                staff = layout.staff
+                printed_start = measure_numbers(page, staff)
+                if details.pdf_measures > 0 and details.omr_measures == details.pdf_measures:
+                    edges = [staff.x0, *staff_barlines(page, staff)]
+                    if len(edges) - 1 == details.pdf_measures:
+                        for slot_idx, (left, right) in enumerate(zip(edges, edges[1:])):
+                            m_idx = details.omr_start + slot_idx + 1  # 1-based
+                            if not (1 <= m_idx <= len(measures)):
+                                continue
+                            strokes = printed_rest_strokes(drawings, staff, left, right, require_caps=True)
+                            if not strokes:
+                                continue
+                            observed_heads = any(
+                                left <= x < right
+                                and staff.top - 6 * staff.line_spacing <= y <= staff.bottom + 6 * staff.line_spacing
+                                and 2.4 * staff.line_spacing <= size <= 4.6 * staff.line_spacing
+                                for x, y, size in heads
+                            )
+                            if observed_heads or _pitched_cell(measures[m_idx - 1]):
+                                continue
+                            mark = printed_rest_info(strokes, staff, numbers)
+                            if mark and mark[1] >= 2:
+                                if m_idx not in counts:
+                                    declared = _rest_style(measures[m_idx - 1])
+                                    if recognize or declared in (None, int(mark[1])):
+                                        counts[m_idx] = int(mark[1])
+                                        if _normalize_rest_measure(measures[m_idx - 1], states[m_idx]):
+                                            mutated = True
+                            elif m_idx not in counts:
+                                stroke_only_indices.add(m_idx)
+            aligned_rows.append({
+                'page': pno,
+                'line': line_no,
+                'printed_start': printed_start,
+                'omr_start': details.omr_start,
+                'omr_end': details.omr_end,
+                'omr_measures': details.omr_measures,
+                'pdf_measures': details.pdf_measures,
+            })
+
+    if not aligned_rows:
+        return counts, [], mutated
+
+    first_known = next((r['printed_start'] for r in aligned_rows if r['printed_start'] is not None), None)
+    if aligned_rows[0]['printed_start'] is None and first_known is not None and first_known > 1:
+        if measures[0].get('implicit') != 'yes':
+            aligned_rows[0]['printed_start'] = 1
+
+    anchors: list[tuple[int, int]] = []
+    last_bar = 0
+    for row_idx, row in enumerate(aligned_rows):
+        val = row['printed_start']
+        if isinstance(val, int) and val > last_bar:
+            anchors.append((row_idx, val))
+            last_bar = val
+
+    if len(anchors) < 2:
+        return counts, [], mutated
+
+    bar_number_checks: list[dict] = []
+    for (a_idx, b_start), (b_idx, b_next) in zip(anchors, anchors[1:]):
+        expected_bars = b_next - b_start
+        if expected_bars <= 0 or b_idx - a_idx > 3:
+            continue
+        span_rows = aligned_rows[a_idx:b_idx]
+        if not all(
+            r['pdf_measures'] > 0 and r['omr_measures'] == r['pdf_measures'] and r['omr_end'] > r['omr_start']
+            for r in span_rows
+        ):
+            continue
+        s_slot = span_rows[0]['omr_start'] + 1
+        e_slot = span_rows[-1]['omr_end']
+        if not (1 <= s_slot <= e_slot <= len(measures)):
+            continue
+        span_indices = list(range(s_slot, e_slot + 1))
+        has_ending = any(measures[idx - 1].find('barline/ending') is not None for idx in span_indices)
+
+        def _cell_span(m_idx: int) -> int:
+            m_el = measures[m_idx - 1]
+            if m_el.get('implicit') == 'yes':
+                return 0
+            c = counts.get(m_idx)
+            if c is not None and c > 1:
+                return c
+            declared = _rest_style(m_el)
+            if declared is not None and declared > 1:
+                return declared
+            return 1
+
+        actual_bars = sum(_cell_span(idx) for idx in span_indices)
+        status = 'verified'
+        extra: dict = {}
+
+        if actual_bars != expected_bars and not has_ending:
+            stroke_targets = [idx for idx in span_indices if idx in stroke_only_indices]
+            rest_targets = [idx for idx in span_indices if idx in counts and counts[idx] > 1]
+            plain_rest_targets = [
+                idx for idx in span_indices
+                if idx not in counts
+                and measures[idx - 1].get('implicit') != 'yes'
+                and not _pitched_cell(measures[idx - 1])
+            ]
+
+            if len(stroke_targets) == 1:
+                target = stroke_targets[0]
+                inferred = expected_bars - (actual_bars - 1)
+                declared = _rest_style(measures[target - 1])
+                if 2 <= inferred <= 999 and (recognize or declared in (None, inferred)):
+                    counts[target] = inferred
+                    stroke_only_indices.discard(target)
+                    if _normalize_rest_measure(measures[target - 1], states[target]):
+                        mutated = True
+                    actual_bars = expected_bars
+                    status = 'inferred_from_bar_numbers'
+                    extra = {
+                        'target_measure': target,
+                        'target_page': next((r['page'] for r in span_rows if r['omr_start'] < target <= r['omr_end']), span_rows[0]['page']),
+                        'target_line': next((r['line'] for r in span_rows if r['omr_start'] < target <= r['omr_end']), span_rows[0]['line']),
+                        'target_cell': next((target - r['omr_start'] for r in span_rows if r['omr_start'] < target <= r['omr_end']), 1),
+                        'calibrated_rest_measures': inferred,
+                    }
+            elif not stroke_targets and len(rest_targets) == 1:
+                target = rest_targets[0]
+                old_val = counts[target]
+                expected_count = expected_bars - (actual_bars - old_val)
+                if 2 <= expected_count <= 999:
+                    if recognize:
+                        counts[target] = expected_count
+                        if _normalize_rest_measure(measures[target - 1], states[target]):
+                            mutated = True
+                        actual_bars = expected_bars
+                        status = 'calibrated_from_bar_numbers'
+                        extra = {
+                            'target_measure': target,
+                            'previous_rest_measures': old_val,
+                            'calibrated_rest_measures': expected_count,
+                        }
+                    else:
+                        status = 'mismatch_review'
+                        extra = {
+                            'target_measure': target,
+                            'previous_rest_measures': old_val,
+                            'suggested_rest_measures': expected_count,
+                        }
+            elif (recognize and not stroke_targets and not rest_targets
+                  and expected_bars > actual_bars and len(plain_rest_targets) == 1):
+                target = plain_rest_targets[0]
+                inferred = expected_bars - (actual_bars - 1)
+                if 2 <= inferred <= 999:
+                    counts[target] = inferred
+                    if _normalize_rest_measure(measures[target - 1], states[target]):
+                        mutated = True
+                    actual_bars = expected_bars
+                    status = 'inferred_from_bar_numbers'
+                    extra = {
+                        'target_measure': target,
+                        'target_page': next((r['page'] for r in span_rows if r['omr_start'] < target <= r['omr_end']), span_rows[0]['page']),
+                        'target_line': next((r['line'] for r in span_rows if r['omr_start'] < target <= r['omr_end']), span_rows[0]['line']),
+                        'target_cell': next((target - r['omr_start'] for r in span_rows if r['omr_start'] < target <= r['omr_end']), 1),
+                        'calibrated_rest_measures': inferred,
+                    }
+
+        if actual_bars != expected_bars and status == 'verified':
+            status = 'mismatch'
+
+        entry = {
+            'page': span_rows[0]['page'],
+            'line': span_rows[0]['line'],
+            'start_measure': s_slot,
+            'end_measure': e_slot,
+            'bar_start': b_start,
+            'bar_end_next': b_next,
+            'expected_bars': expected_bars,
+            'actual_bars': actual_bars,
+            'status': status,
+        }
+        entry.update(extra)
+        bar_number_checks.append(entry)
+
+    return counts, bar_number_checks, mutated
+
+
+def reconcile_pdf_numbered_rests_detailed(pdf_path: Path, xml_path: Path, *, recognize=False):
+    """Reconcile numbered rests and run bar-number cross-checks. Never writes inputs."""
+    root, counts, evidence, changed = _reconcile_pdf_numbered_rests_core(pdf_path, xml_path, recognize=recognize)
+    counts, bar_checks, cal_mutated = calibrate_multirests_with_bar_numbers(
+        pdf_path, root, counts, recognize=recognize
+    )
+    if cal_mutated:
+        changed = True
+    # Reflect bar-number inferences/calibrations back onto matching evidence marks
+    by_target = {
+        item['target_measure']: item
+        for item in bar_checks
+        if 'target_measure' in item and item.get('status') in (
+            'inferred_from_bar_numbers', 'calibrated_from_bar_numbers'
+        )
+    }
+    by_pos = {
+        (item['target_page'], item['target_line'], item['target_cell']): item
+        for item in by_target.values()
+        if all(k in item for k in ('target_page', 'target_line', 'target_cell'))
+    }
+    if by_target:
+        for mark in evidence:
+            check = by_target.get(mark.get('musicxml_index'))
+            if check is None:
+                check = by_pos.get((mark.get('page'), mark.get('line'), mark.get('cell')))
+            if check is not None:
+                mark['musicxml_index'] = check['target_measure']
+                mark['status'] = check['status']
+                mark['calibrated_rest_measures'] = check['calibrated_rest_measures']
+    return root, counts, evidence, bar_checks, changed
+
+
 def reconcile_pdf_numbered_rests(pdf_path: Path, xml_path: Path, *, recognize=False):
     """Return a compact derived tree and local evidence. Never write inputs."""
+    root, counts, evidence, _bar_checks, changed = reconcile_pdf_numbered_rests_detailed(
+        pdf_path, xml_path, recognize=recognize
+    )
+    return root, counts, evidence, changed
+
+
+def _reconcile_pdf_numbered_rests_core(pdf_path: Path, xml_path: Path, *, recognize=False):
+    """Core per-system vector H-bar and printed digit reconciliation."""
     root = ET.fromstring(read_musicxml_bytes(xml_path))
     parts = root.findall('part')
     if len(parts) != 1 or any(t.text and t.text.strip() != '1' for t in root.findall('.//attributes/staves')):

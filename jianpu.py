@@ -332,21 +332,33 @@ def recover_pdf_multirests(score_pdf: Path, mxl: Path, work: Path, stem: str,
         enriched = enriched.with_name(enriched.stem + '.derived.musicxml')
     data = {'source_pdf': str(score_pdf.resolve()), 'source_musicxml': str(mxl.resolve())}
     try:
-        from core.omr.numbered_rests import reconcile_pdf_numbered_rests
+        from core.omr.numbered_rests import reconcile_pdf_numbered_rests_detailed
 
         data.update(source_pdf_sha256=_sha256_file(score_pdf), source_musicxml_sha256=_sha256_file(mxl))
-        root, counts, decisions, changed = reconcile_pdf_numbered_rests(score_pdf, mxl, recognize=recognize)
+        root, counts, decisions, bar_checks, changed = reconcile_pdf_numbered_rests_detailed(
+            score_pdf, mxl, recognize=recognize
+        )
         if changed:
             import xml.etree.ElementTree as ET
             atomic_write_text(enriched, ET.tostring(root, encoding='unicode', xml_declaration=True))
         used = enriched if changed else mxl
         data.update(status='inferred' if changed else 'checked',
                     used_musicxml=str(used.resolve()), used_musicxml_sha256=_sha256_file(used),
-                    decisions=decisions)
+                    decisions=decisions, bar_number_checks=bar_checks)
         atomic_write_text(report, json.dumps(data, ensure_ascii=False, indent=2))
         pending = sum('musicxml_index' not in item for item in decisions)
-        if counts or pending:
-            print(f'[multirest] {len(counts)} 处长休止确定格位与数字，{pending} 处待校对。报告：{report}')
+        bar_fixed = sum(
+            1 for item in bar_checks
+            if item.get('status') in ('inferred_from_bar_numbers', 'calibrated_from_bar_numbers')
+        )
+        bar_mismatch = sum(
+            1 for item in bar_checks
+            if item.get('status') in ('mismatch', 'mismatch_review')
+        )
+        if counts or pending or bar_fixed or bar_mismatch:
+            extra = f'（含小节号辅助校对 {bar_fixed} 处）' if bar_fixed else ''
+            mismatch_note = f'，{bar_mismatch} 行小节号核对不一致' if bar_mismatch else ''
+            print(f'[multirest] {len(counts)} 处长休止确定格位与数字{extra}，{pending} 处待校对{mismatch_note}。报告：{report}')
         return used, counts
     except Exception as exc:
         data.update(status='error', error=str(exc))

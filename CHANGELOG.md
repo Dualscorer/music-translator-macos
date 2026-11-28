@@ -1,5 +1,12 @@
 # 版本日志
 
+## [v1.2.0] · 2026-11-28 · 长休止识别强化、行首小节号辅助校对与跨字体检测
+
+- 修复 OMR 将带端帽 H 形长休止横杠误识为伪音符导致漏恢的问题，并支持整行纯休止拆分小节的确定性折叠合并；《秦兵马俑》高唢第 3 页 14 处长休止匹配率由 v1.1.0 的 7/14 提升至 **14/14（0 待校对）**。
+- 新增基于矢量原谱行首印刷小节号的区间守恒校对，可在长休止数字缺失或 OMR 误读时自动反推/校准唯一长休止格小节数，并将逐行核对明细写入 `*.pdf-multirests.json` 的 `bar_number_checks`；显式 `--mxl` 冲突项与反复跳房子区间保持保守保护。
+- 改进印刷小节号提取，兼容 Times New Roman 斜体以外的常规非音乐字体，并过滤页眉页码干扰。
+- 自动测试 265 项全部通过（0 跳过、0 失败）。详细对比、真实样谱实测和原创样片见 [v1.2.0 发布说明](docs/releases/v1.2.0.md)。
+
 ## [v1.1.0] · 2026-11-24 · 多小节休止与原谱对齐
 
 - 根据矢量原谱的小节边界、H 形休止符和数字核对 MusicXML，恢复有唯一证据的长休止格和数字，疑点独立报告。
@@ -16,5 +23,6 @@
 - Mac 应用按当前架构构建。Intel 路径可用 x86_64 的依赖和 LilyPond 将已有 MusicXML/MXL 转成简谱。已在 Rosetta 验证导入和导出，完整的 Intel Homr 环境仍受依赖轮子限制。
 - 实测 M5 Max 的五页《曲笛》识谱耗时，CPU 20.71 秒、Core ML GPU 14.94 秒、Core ML ANE 20.87 秒。三种模式的音高、起点、时值及休止序列一致。批大小为 1 的模式也通过样谱验证。测试范围与复现命令见 [macOS 安装与使用](docs/macos_setup.md#7-硬件加速与低内存设置)。
 
+[v1.2.0]: docs/releases/v1.2.0.md
 [v1.1.0]: docs/releases/v1.1.0.md
-[v1.0.0]: https://github.com/dingle2001/music-translator-macos/commit/a3075e632da37ab83aa3511e962c8bea69b94636
+[v1.0.0]: https://github.com/Dualscorer/music-translator-macos/commit/a3075e632da37ab83aa3511e962c8bea69b94636
