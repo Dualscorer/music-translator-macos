@@ -41,7 +41,7 @@ starpacker 的项目基于更早的 [xuxiran/translate-staff-to-simple-musical-n
 
 ## 版本
 
-[v1.1.0 · 多小节休止与原谱对齐](docs/releases/v1.1.0.md) · [版本日志](CHANGELOG.md) · [GitHub 发布页](https://github.com/dingle2001/music-translator-macos/releases)
+[v1.2.0 · 长休止识别强化、行首小节号辅助校对与跨字体检测](docs/releases/v1.2.0.md) · [版本日志](CHANGELOG.md) · [GitHub 发布页](https://github.com/Dualscorer/music-translator-macos/releases)
 
 ## ✨ 这是什么
 
@@ -165,84 +165,14 @@ Apple Silicon 用户可按 [macOS 安装与使用](docs/macos_setup.md) 配置�
 ### 1. 本项目 + Python 环境
 
 ```bash
-git clone https://github.com/dingle2001/music-translator-macos.git
+git clone https://github.com/Dualscorer/music-translator-macos.git
 cd music-translator-macos
 
-python -m venv .venv && source .venv/bin/activate      # 建议 Python 3.10+
-pip install -r requirements.txt
+python -m venv .venv && source .venv/bin/activate      # 建议 Python 3.11+
+pip install -r requirements-macos.txt                 # 或 pip install -r requirements.txt
 ```
 
-#### 本机环境记录（2026-11-02）
-
-本机 Conda 安装在 `/opt/conda`，当前 `conda env list` 只列出 `base`，没有旧记录中的
-`sumisora` 环境。`base` 使用 Python 3.13.5；LilyPond 位于 `/usr/bin/lilypond`，版本 2.22.1。
-这台服务器已经有项目运行环境 `/tmp/music_translator_env`。它是用 Conda 的 Python 创建的 `venv`，
-所以不会显示在 `conda env list` 中；其中已安装本项目依赖。登录服务器后这样激活并运行：
-
-```bash
-conda deactivate                  # 如果提示符当前显示 (base)
-source /tmp/music_translator_env/bin/activate
-which python                      # 应显示 /tmp/music_translator_env/bin/python
-```
-
-激活后，在项目根目录 `/liuyutian/music_translator_refresh` 执行下面的四条常用命令。
-四个参数 `--mode both --engine spaced --layout single` 就是默认值，写出来是为了让命令自解释；
-`TMPDIR=/tmp` 必须带，否则 LilyPond 可能找不到可用的临时目录。
-
-**1. 固定调 · 单个 PDF**（C 恒为 `1`，按音名标升降号）
-
-```bash
-TMPDIR=/tmp python jianpu.py input/01_梆笛.pdf \
-  -o output/01_梆笛_fixed \
-  --mode both --engine spaced --layout single --pitch-mode fixed
-```
-
-产出 `output/01_梆笛_fixed.jianpu.pdf` 与 `output/01_梆笛_fixed.insitu.pdf`。
-`-o` 在这里是**文件名前缀**，不是目录。
-
-**2. 固定调 · 整个文件夹**
-
-```bash
-TMPDIR=/tmp python batch.py input -o output_fixed \
-  --mode both --engine spaced --layout single --pitch-mode fixed \
-  --zip output_fixed/insitu_fixed.zip
-```
-
-`-o` 在这里是**输出目录**；每份曲目得到 `<曲名>.jianpu.pdf`、`<曲名>.insitu.pdf`、
-`<曲名>.insitu.report.json` 和 `<曲名>.log`。`--zip` 会把本次成功生成的
-`insitu.pdf` 打成 `output_fixed/insitu_fixed.zip`（平铺，失败的不入包）。
-识谱缓存放在 `output_fixed/work/`，重复运行可直接复用。
-
-**3. 首调 · 单个 PDF**（默认 `1=D` 之类，随调号移动）
-
-```bash
-TMPDIR=/tmp python jianpu.py input/01_梆笛.pdf \
-  -o output/01_梆笛 \
-  --mode both --engine spaced --layout single --pitch-mode movable
-```
-
-`--pitch-mode movable` 也是默认值，可省略；省略时行为相同。
-
-**4. 首调 · 整个文件夹**
-
-```bash
-TMPDIR=/tmp python batch.py input -o output \
-  --mode both --engine spaced --layout single --pitch-mode movable \
-  --zip output/insitu.zip
-```
-
-这是最常用的批量命令：`output/` 下得到全部曲目的两种 PDF、逐份报告与日志，
-以及一个 `output/insitu.zip` 方便一次下载全部原位简谱。
-
-该环境位于 `/tmp`，容器重置后可能需要重建。重建时在项目根目录执行：
-
-```bash
-/opt/conda/bin/python -m venv /tmp/music_translator_env
-/tmp/music_translator_env/bin/pip install -r requirements.txt
-```
-
-首次识谱可能需要联网下载 Homr 模型。项目克隆到其他机器时建议使用上面的 `.venv` 安装方式。
-若环境变量 `TMPDIR` 指向不存在的目录，LilyPond 无法生成 PDF；运行前指定 `TMPDIR=/tmp`。
+Apple Silicon 用户建议使用 [docs/macos_setup.md](docs/macos_setup.md) 中的锁定依赖 `requirements-macos.txt`，并在运行前加载 `source scripts/env.sh`。首次识谱可能需要联网下载 Homr 模型；若环境变量 `TMPDIR` 指向不存在或不可写的目录，LilyPond 将无法生成 PDF，可在运行前指定 `TMPDIR=/tmp`。
 
 ### 2. LilyPond（必需，系统级）
 
